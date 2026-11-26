@@ -1,0 +1,4 @@
+module CFastScanner {
+    header "CFastScanner.h"
+    export *
+}
