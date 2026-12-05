@@ -45,7 +45,8 @@ public final class FSEventsMonitor {
         let flags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagFileEvents |
             kFSEventStreamCreateFlagNoDefer |
-            kFSEventStreamCreateFlagWatchRoot
+            kFSEventStreamCreateFlagWatchRoot |
+            kFSEventStreamCreateFlagIgnoreSelf
         )
 
         let callback: FSEventStreamCallback = { (

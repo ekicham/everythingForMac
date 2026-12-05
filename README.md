@@ -28,7 +28,14 @@
 zsh scripts/build_app.sh
 ```
 
+如需直接生成可分发安装的 `.dmg` 磁盘镜像安装包（默认版本号 `v1.0.1`）：
+
+```zsh
+zsh scripts/build_dmg.sh v1.0.1
+```
+
 构建产物位于 `dist/` 目录：
+- **安装包镜像**：`dist/EverythingMac-v1.0.1.dmg`（附带 `EverythingMac-v1.0.1.dmg.sha256` 校验文件）
 - **桌面应用**：`dist/EverythingMac.app`
   ```zsh
   open dist/EverythingMac.app

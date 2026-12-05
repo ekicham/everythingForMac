@@ -2,7 +2,7 @@ import Foundation
 import CFastScanner
 
 public enum EverythingCoreInfo {
-    public static let version = "1.0.0"
+    public static let version = "1.0.1"
     public static let appName = "EverythingMac"
 }
 
@@ -274,8 +274,9 @@ public struct IndexStats: Sendable {
 }
 
 /// High-performance packed file index arena modeled after Voidtools Everything.
-/// Immutable/COW-friendly when queried from background threads; incremental updates produce a fresh snapshot.
-public final class CompactFileArena: @unchecked Sendable {
+/// Value-type `struct` backed by `ContiguousArray` & `Dictionary` Copy-On-Write storage:
+/// readers (search threads & UI) hold immutable snapshots whose buffers are never invalidated by background updates.
+public struct CompactFileArena: Sendable {
     public internal(set) var records: ContiguousArray<FileRecord>
     public internal(set) var nameBytes: ContiguousArray<UInt8>
     public internal(set) var lowerNameBytes: ContiguousArray<UInt8>
@@ -389,7 +390,7 @@ public final class CompactFileArena: @unchecked Sendable {
 
     /// Appends a single record to the arena (used during incremental updates and indexing)
     @discardableResult
-    public func appendEntry(
+    public mutating func appendEntry(
         nameUTF8: UnsafeBufferPointer<UInt8>,
         parentDirIndex: Int32,
         isDirectory: Bool,
@@ -449,7 +450,7 @@ public final class CompactFileArena: @unchecked Sendable {
     }
 
     /// Interns or looks up a directory path in `directories`
-    public func internDirectory(_ path: String) -> Int32 {
+    public mutating func internDirectory(_ path: String) -> Int32 {
         let normalized = Self.normalizePath(path)
         if let existing = dirPathToIndex[normalized] {
             return existing

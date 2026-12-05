@@ -61,7 +61,8 @@ final class MainWindowController: NSWindowController,
     private let statusRightLabel = NSTextField(labelWithString: "")
 
     // State
-    private var currentArena = CompactFileArena()
+    private var latestIndexedArena = CompactFileArena()
+    private var displayedArena = CompactFileArena()
     private var matchingIndices: [Int32] = []
     private var lastElapsedMs: Double = 0
     private var searchOptions = SearchOptions()
@@ -109,8 +110,8 @@ final class MainWindowController: NSWindowController,
     // MARK: - External Hooks
 
     func applyArenaSnapshot(_ arena: CompactFileArena) {
-        self.currentArena = arena
-        triggerSearch()
+        self.latestIndexedArena = arena
+        triggerSearch(preserveSelection: true)
     }
 
     func updateIndexingProgress(isIndexing: Bool, count: Int) {
@@ -484,7 +485,7 @@ final class MainWindowController: NSWindowController,
         return false
     }
 
-    private func triggerSearch() {
+    private func triggerSearch(preserveSelection: Bool = false) {
         activeSearchCancellation?.cancel()
         let token = FileIndexer.CancellationToken()
         activeSearchCancellation = token
@@ -493,7 +494,10 @@ final class MainWindowController: NSWindowController,
         let gen = searchGeneration
         let queryText = searchField.stringValue
         let opts = searchOptions
-        let arenaSnapshot = currentArena
+        let arenaSnapshot = latestIndexedArena
+        let previouslySelectedPaths: Set<String> = preserveSelection
+            ? Set(selectedItemViews().map(\.fullPath))
+            : []
 
         searchQueue.async { [weak self] in
             guard let self = self else { return }
@@ -507,12 +511,32 @@ final class MainWindowController: NSWindowController,
 
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.searchGeneration == gen else { return }
+                // Update displayedArena and matchingIndices atomically from the exact same snapshot!
+                self.displayedArena = arenaSnapshot
                 self.matchingIndices = result.matchingIndices
                 self.lastElapsedMs = result.elapsedMs
                 self.tableView.reloadData()
                 if !self.matchingIndices.isEmpty {
-                    self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                    self.tableView.scrollRowToVisible(0)
+                    var restoredIndexes = IndexSet()
+                    if !previouslySelectedPaths.isEmpty {
+                        for (row, recIdx) in self.matchingIndices.prefix(5000).enumerated() {
+                            if let item = self.displayedArena.itemView(at: recIdx),
+                               previouslySelectedPaths.contains(item.fullPath) {
+                                restoredIndexes.insert(row)
+                                if restoredIndexes.count == previouslySelectedPaths.count {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !restoredIndexes.isEmpty {
+                        self.tableView.selectRowIndexes(restoredIndexes, byExtendingSelection: false)
+                    } else {
+                        self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                        if !preserveSelection {
+                            self.tableView.scrollRowToVisible(0)
+                        }
+                    }
                 } else {
                     self.pathPreviewLabel.stringValue = ""
                 }
@@ -530,7 +554,7 @@ final class MainWindowController: NSWindowController,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard row >= 0, row < matchingIndices.count,
               let colID = tableColumn?.identifier,
-              let item = currentArena.itemView(at: matchingIndices[row]) else {
+              let item = displayedArena.itemView(at: matchingIndices[row]) else {
             return nil
         }
 
@@ -711,7 +735,7 @@ final class MainWindowController: NSWindowController,
         }
         return indexes.compactMap { row in
             guard row >= 0, row < matchingIndices.count else { return nil }
-            return currentArena.itemView(at: matchingIndices[row])
+            return displayedArena.itemView(at: matchingIndices[row])
         }
     }
 
@@ -877,13 +901,13 @@ final class MainWindowController: NSWindowController,
 
     private func refreshStatusBar() {
         let shownCount = EverythingFormatters.formatCount(matchingIndices.count)
-        let totalCount = EverythingFormatters.formatCount(currentArena.activeCount)
+        let totalCount = EverythingFormatters.formatCount(displayedArena.activeCount)
         let msStr = String(format: "%.1f ms", lastElapsedMs)
 
         if isIndexing {
             let scanned = EverythingFormatters.formatCount(indexingScannedCount)
             statusLeftLabel.stringValue = "正在建立索引 (\(scanned) 项)… | 当前显示 \(shownCount) 个对象"
-        } else if matchingIndices.count == currentArena.activeCount {
+        } else if matchingIndices.count == displayedArena.activeCount {
             statusLeftLabel.stringValue = "共 \(totalCount) 个对象 (\(msStr))"
         } else {
             statusLeftLabel.stringValue = "\(shownCount) / \(totalCount) 个对象 (\(msStr))"

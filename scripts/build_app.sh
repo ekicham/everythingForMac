@@ -20,6 +20,7 @@ fi
 ARCH="$(uname -m)"
 TARGET="${ARCH}-apple-macosx13.0"
 OPT_FLAGS="-O"
+SEMVER="${${APP_VERSION:-1.0.1}#v}"
 
 if [[ "${1:-}" == "--debug" ]]; then
     OPT_FLAGS="-Onone -g"
@@ -194,7 +195,7 @@ EOF
 "$BUILD_DIR/bin/gen_icon" "$ICONSET_DIR"
 /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
+cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -216,9 +217,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${SEMVER}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${SEMVER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

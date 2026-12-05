@@ -73,7 +73,7 @@ public final class QueryEngine {
         case substring(needle: [UInt8], caseSensitive: Bool, wholeWord: Bool, matchPath: Bool)
         case wildcard(pattern: [UInt8], caseSensitive: Bool, matchPath: Bool)
         case regex(NSRegularExpression, matchPath: Bool)
-        case extensions(Set<[UInt8]>)
+        case extensions([[UInt8]])
         case sizeRange(min: Int64?, max: Int64?, notEqual: Int64?)
         case dateRange(min: Int64?, max: Int64?)
         case nameLengthRange(min: Int?, max: Int?)
@@ -399,15 +399,21 @@ public final class QueryEngine {
             if cat == .all { return true }
             return record.category == cat.rawValue
 
-        case .extensions(let extSet):
+        case .extensions(let extList):
             guard record.extOffset != 0xFFFF, record.extOffset < record.nameLength else {
                 return false
             }
             let start = Int(record.nameOffset) + Int(record.extOffset)
             let len = Int(record.nameLength) - Int(record.extOffset)
             guard start >= 0, start + len <= origCount else { return false }
-            let extSlice = Array(UnsafeBufferPointer(start: lowerNames.advanced(by: start), count: len))
-            return extSet.contains(extSlice)
+            let extPtr = lowerNames.advanced(by: start)
+            for candidate in extList where candidate.count == len {
+                let matched = candidate.withUnsafeBufferPointer { cBuf in
+                    memcmp(extPtr, cBuf.baseAddress!, len) == 0
+                }
+                if matched { return true }
+            }
+            return false
 
         case .sizeRange(let minVal, let maxVal, let notEq):
             if record.isDirectory { return false }
@@ -875,7 +881,7 @@ public final class QueryEngine {
                 }
                 .filter { !$0.isEmpty }
             if parts.isEmpty { return .matchAll }
-            return .extensions(Set(parts))
+            return .extensions(Array(Set(parts)))
 
         case "folder", "dir", "folders":
             if arg.isEmpty { return .folderOnly }

@@ -134,14 +134,22 @@ public final class IndexManager {
             }
             self.workQueue.async { [weak self] in
                 guard let self = self, !self.isIndexing else { return }
+                var didMutate = false
                 let updated = self.indexer.applyIncrementalUpdate(
                     changedDirPaths: dirtyDirs,
                     latestEventId: latestEventId,
                     to: self.arena,
-                    configuration: self.configuration
+                    configuration: self.configuration,
+                    didMutate: &didMutate
                 )
-                self.setArena(updated)
-                self.scheduleDeferredCacheSave()
+                if didMutate {
+                    self.setArena(updated)
+                    self.scheduleDeferredCacheSave()
+                } else {
+                    self.stateLock.lock()
+                    self._arena = updated
+                    self.stateLock.unlock()
+                }
             }
         }
         monitor.start(paths: cfg.rootPaths, sinceEventId: sinceEventId)
@@ -152,10 +160,15 @@ public final class IndexManager {
         pendingSaveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self, !self.isIndexing else { return }
-            try? IndexPersistence.save(arena: self.arena, configFingerprint: self.configuration.fingerprint)
+            var snapshot = self.arena
+            if snapshot.deletedCount > 0 {
+                snapshot = FileIndexer.compactArena(snapshot)
+                self.setArena(snapshot)
+            }
+            try? IndexPersistence.save(arena: snapshot, configFingerprint: self.configuration.fingerprint)
         }
         pendingSaveWorkItem = item
-        workQueue.asyncAfter(deadline: .now() + 20.0, execute: item)
+        workQueue.asyncAfter(deadline: .now() + 90.0, execute: item)
     }
 
     private func setArena(_ newArena: CompactFileArena) {

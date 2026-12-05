@@ -10,7 +10,7 @@ struct ESCommandLine {
             return
         }
         if args.contains("-v") || args.contains("--version") {
-            print("es (EverythingMac CLI) \(EverythingCoreInfo.version)")
+            print("es (EverythingMac CLI) v\(EverythingCoreInfo.version)")
             return
         }
 

@@ -198,7 +198,7 @@ final class EverythingAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showAboutPanel() {
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "EverythingMac",
-            .applicationVersion: EverythingCoreInfo.version,
+            .applicationVersion: "v\(EverythingCoreInfo.version)",
             .credits: NSAttributedString(string: "受 Voidtools Everything 启发构建的原生 macOS 毫秒级文件搜索引擎。\n底层基于 getattrlistbulk + 紧凑内存 Arena + FSEvents 实时监听。")
         ])
     }

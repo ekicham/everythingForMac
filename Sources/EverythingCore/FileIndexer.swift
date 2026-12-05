@@ -56,7 +56,7 @@ public final class FileIndexer {
         let latestEventId = FSEventsGetCurrentEventId()
 
         let excludedNames = Set(configuration.excludedDirNames)
-        let excludedPaths = Set(configuration.excludedPaths.map { CompactFileArena.normalizePath($0) })
+        let excludedPaths = configuration.effectiveExcludedPaths
         let skipFirmlinks = configuration.rootPaths.contains { CompactFileArena.normalizePath($0) == "/" }
         let indexPackages = configuration.indexInsidePackages
 
@@ -193,7 +193,7 @@ public final class FileIndexer {
             }
         }
 
-        let arena = CompactFileArena()
+        var arena = CompactFileArena()
         arena.records.reserveCapacity(totalRecords)
         arena.nameBytes.reserveCapacity(totalNameBytes + 1024)
         arena.lowerNameBytes.reserveCapacity(totalNameBytes + 1024)
@@ -270,42 +270,90 @@ public final class FileIndexer {
 
     // MARK: - Incremental Directory Update (FSEvents)
 
-    /// Incrementally updates `changedDirPaths` inside an existing `CompactFileArena`.
-    /// Marks stale entries in affected directories as deleted and appends fresh entries.
-    /// Automatically compacts the arena if tombstones exceed 15% of capacity.
+    /// Fast UTF-8 byte path prefix check (`path == prefix` or `path` is inside `prefix + "/"`),
+    /// bypassing Swift's slow Unicode NFC/NFD grapheme canonicalizer.
+    @inline(__always)
+    private static func isSameOrSubpathUTF8(_ pathUTF8: [UInt8], prefixUTF8: [UInt8]) -> Bool {
+        if prefixUTF8 == [0x2F] { // "/"
+            return !pathUTF8.isEmpty && pathUTF8[0] == 0x2F
+        }
+        let plen = prefixUTF8.count
+        if pathUTF8.count < plen { return false }
+        if pathUTF8.count > plen && pathUTF8[plen] != 0x2F { return false }
+        return pathUTF8.withUnsafeBufferPointer { pBuf in
+            prefixUTF8.withUnsafeBufferPointer { preBuf in
+                memcmp(pBuf.baseAddress!, preBuf.baseAddress!, plen) == 0
+            }
+        }
+    }
+
+    /// Incrementally updates `changedDirPaths` on a Copy-On-Write value copy of `currentArena`.
+    /// Never mutates buffers referenced by concurrent search or UI snapshots.
     public func applyIncrementalUpdate(
         changedDirPaths: [String],
         latestEventId: UInt64,
         to currentArena: CompactFileArena,
         configuration: IndexConfiguration
     ) -> CompactFileArena {
+        var didMutate = false
+        return applyIncrementalUpdate(
+            changedDirPaths: changedDirPaths,
+            latestEventId: latestEventId,
+            to: currentArena,
+            configuration: configuration,
+            didMutate: &didMutate
+        )
+    }
+
+    public func applyIncrementalUpdate(
+        changedDirPaths: [String],
+        latestEventId: UInt64,
+        to currentArena: CompactFileArena,
+        configuration: IndexConfiguration,
+        didMutate: inout Bool
+    ) -> CompactFileArena {
+        didMutate = false
         guard !changedDirPaths.isEmpty else { return currentArena }
 
+        var nextArena = currentArena
         let excludedNames = Set(configuration.excludedDirNames)
-        let excludedPaths = Set(configuration.excludedPaths.map { CompactFileArena.normalizePath($0) })
-        let roots = configuration.rootPaths.map { CompactFileArena.normalizePath($0) }
+        let excludedPathsSet = configuration.effectiveExcludedPaths
+        let excludedPathsUTF8 = excludedPathsSet.map { Array($0.utf8) }
+        let rootsUTF8 = configuration.rootPaths.map { Array(CompactFileArena.normalizePath($0).utf8) }
 
-        // Filter to directories within configured roots and not excluded
+        // Filter to directories within configured roots and not inside excluded paths
         var targetDirs = Set<String>()
         for rawPath in changedDirPaths {
             let norm = CompactFileArena.normalizePath(rawPath)
-            if excludedPaths.contains(norm) { continue }
-            let baseName = (norm as NSString).lastPathComponent
-            if excludedNames.contains(baseName) { continue }
-            let inScope = roots.contains { root in
-                if root == "/" { return true }
-                return norm == root || norm.hasPrefix(root + "/")
+            let normUTF8 = Array(norm.utf8)
+
+            let isExcluded = excludedPathsUTF8.contains { exPrefix in
+                Self.isSameOrSubpathUTF8(normUTF8, prefixUTF8: exPrefix)
+            }
+            if isExcluded { continue }
+
+            // Check if any ancestor component matches excludedDirNames
+            let components = norm.split(separator: "/").map(String.init)
+            if components.contains(where: { excludedNames.contains($0) }) {
+                continue
+            }
+
+            let inScope = rootsUTF8.contains { rootUTF8 in
+                Self.isSameOrSubpathUTF8(normUTF8, prefixUTF8: rootUTF8)
             }
             if inScope {
                 targetDirs.insert(norm)
             }
         }
+
         if targetDirs.isEmpty {
-            currentArena.stats.lastEventId = max(currentArena.stats.lastEventId, latestEventId)
-            return currentArena
+            nextArena.stats.lastEventId = max(nextArena.stats.lastEventId, latestEventId)
+            return nextArena
         }
 
-        // Also detect if any target directory no longer exists on disk (recursively invalidate subtree)
+        didMutate = true
+
+        // Detect if any target directory no longer exists on disk (recursively invalidate subtree)
         var removedDirPrefixes: [String] = []
         var existingDirsToRescan: [String] = []
         for dir in targetDirs {
@@ -317,50 +365,66 @@ public final class FileIndexer {
             }
         }
 
-        // Determine affected directory indices in currentArena
+        // Determine affected directory indices in nextArena
         var directRefreshDirIndices = Set<Int32>()
         for dir in existingDirsToRescan {
-            let idx = currentArena.internDirectory(dir)
+            let idx = nextArena.internDirectory(dir)
             directRefreshDirIndices.insert(idx)
         }
 
         var subtreeRemovedDirIndices = Set<Int32>()
+        var removedDirTargetsByParent: [Int32: [[UInt8]]] = [:]
         if !removedDirPrefixes.isEmpty {
-            for i in 0..<currentArena.directories.count {
-                let dpath = currentArena.directories[i].fullPath
-                for prefix in removedDirPrefixes {
-                    if dpath == prefix || dpath.hasPrefix(prefix + "/") {
+            let removedPrefixesUTF8 = removedDirPrefixes.map { Array($0.utf8) }
+            for i in 0..<nextArena.directories.count {
+                let dpathUTF8 = Array(nextArena.directories[i].fullPath.utf8)
+                for prefixUTF8 in removedPrefixesUTF8 {
+                    if Self.isSameOrSubpathUTF8(dpathUTF8, prefixUTF8: prefixUTF8) {
                         subtreeRemovedDirIndices.insert(Int32(i))
                         break
                     }
+                }
+            }
+            for remPath in removedDirPrefixes {
+                let parentRaw = (remPath as NSString).deletingLastPathComponent
+                let parentNorm = CompactFileArena.normalizePath(parentRaw.isEmpty ? "/" : parentRaw)
+                if let pIdx = nextArena.dirPathToIndex[parentNorm] {
+                    let baseUTF8 = Array((remPath as NSString).lastPathComponent.utf8)
+                    removedDirTargetsByParent[pIdx, default: []].append(baseUTF8)
                 }
             }
         }
 
         let invalidatedParentIndices = directRefreshDirIndices.union(subtreeRemovedDirIndices)
 
-        // Tombstone old records in invalidated directories & removed directory records themselves
+        // Tombstone old records in invalidated directories & removed directory records themselves (zero String allocations!)
         var removedFiles = 0
         var removedDirs = 0
         var removedBytes: Int64 = 0
 
-        for i in 0..<currentArena.records.count {
-            let rec = currentArena.records[i]
+        for i in 0..<nextArena.records.count {
+            let rec = nextArena.records[i]
             if rec.isDeleted { continue }
 
             var shouldDelete = invalidatedParentIndices.contains(rec.parentIndex)
-            if !shouldDelete && rec.isDirectory && !removedDirPrefixes.isEmpty {
-                let parentPath = currentArena.directoryPath(for: rec)
-                let itemName = currentArena.name(for: rec)
-                let fullPath = (parentPath == "/") ? "/\(itemName)" : "\(parentPath)/\(itemName)"
-                if removedDirPrefixes.contains(fullPath) {
-                    shouldDelete = true
+            if !shouldDelete && rec.isDirectory, let candidateNames = removedDirTargetsByParent[rec.parentIndex] {
+                let start = Int(rec.nameOffset)
+                let len = Int(rec.nameLength)
+                if start >= 0 && start + len <= nextArena.nameBytes.count {
+                    shouldDelete = nextArena.nameBytes.withUnsafeBufferPointer { nb in
+                        let recNamePtr = nb.baseAddress!.advanced(by: start)
+                        return candidateNames.contains { cand in
+                            cand.count == len && cand.withUnsafeBufferPointer { cBuf in
+                                memcmp(recNamePtr, cBuf.baseAddress!, len) == 0
+                            }
+                        }
+                    }
                 }
             }
 
             if shouldDelete {
-                currentArena.records[i].flags |= EntryFlags.isDeleted.rawValue
-                currentArena.deletedCount += 1
+                nextArena.records[i].flags |= EntryFlags.isDeleted.rawValue
+                nextArena.deletedCount += 1
                 if rec.isDirectory {
                     removedDirs += 1
                 } else {
@@ -376,15 +440,16 @@ public final class FileIndexer {
         var addedBytes: Int64 = 0
         var queue = existingDirsToRescan
         var scannedInTurn = Set<String>()
+        let rootsContainSlash = configuration.rootPaths.contains { CompactFileArena.normalizePath($0) == "/" }
 
         while let dir = queue.popLast() {
             if !scannedInTurn.insert(dir).inserted { continue }
-            let parentIdx = currentArena.internDirectory(dir)
+            let parentIdx = nextArena.internDirectory(dir)
             let scanRes = Self.scanSingleDirectory(
                 dirPath: dir,
                 excludedNames: excludedNames,
-                excludedPaths: excludedPaths,
-                skipFirmlinks: roots.contains("/"),
+                excludedPaths: excludedPathsSet,
+                skipFirmlinks: rootsContainSlash,
                 indexPackages: configuration.indexInsidePackages
             )
 
@@ -394,7 +459,7 @@ public final class FileIndexer {
                 let isHid = (item.flags & UInt8(CFS_FLAG_HIDDEN)) != 0
 
                 item.nameBytes.withUnsafeBufferPointer { buf in
-                    _ = currentArena.appendEntry(
+                    _ = nextArena.appendEntry(
                         nameUTF8: buf,
                         parentDirIndex: parentIdx,
                         isDirectory: isDir,
@@ -415,27 +480,27 @@ public final class FileIndexer {
 
             // If a brand-new child subdirectory appeared that wasn't previously in dirPathToIndex, scan it too!
             for child in scanRes.childDirsToVisit {
-                if currentArena.dirPathToIndex[child.path] == nil {
+                if nextArena.dirPathToIndex[child.path] == nil {
                     queue.append(child.path)
                 }
             }
         }
 
-        currentArena.stats.totalFiles = max(0, currentArena.stats.totalFiles - removedFiles + addedFiles)
-        currentArena.stats.totalDirectories = max(0, currentArena.stats.totalDirectories - removedDirs + addedDirs)
-        currentArena.stats.totalBytes = max(0, currentArena.stats.totalBytes - removedBytes + addedBytes)
-        currentArena.stats.lastUpdated = Date()
-        currentArena.stats.lastEventId = max(currentArena.stats.lastEventId, latestEventId)
+        nextArena.stats.totalFiles = max(0, nextArena.stats.totalFiles - removedFiles + addedFiles)
+        nextArena.stats.totalDirectories = max(0, nextArena.stats.totalDirectories - removedDirs + addedDirs)
+        nextArena.stats.totalBytes = max(0, nextArena.stats.totalBytes - removedBytes + addedBytes)
+        nextArena.stats.lastUpdated = Date()
+        nextArena.stats.lastEventId = max(nextArena.stats.lastEventId, latestEventId)
 
-        // Compact arena if tombstones exceed 15% and > 10,000 deleted records
-        if currentArena.deletedCount > 10_000 && currentArena.deletedCount * 100 > currentArena.records.count * 15 {
-            return Self.compactArena(currentArena)
+        // Compact arena eagerly if tombstones exceed 5,000 or 10% of records
+        if nextArena.deletedCount > 5_000 || (nextArena.deletedCount > 512 && nextArena.deletedCount * 10 > nextArena.records.count) {
+            return Self.compactArena(nextArena)
         }
-        return currentArena
+        return nextArena
     }
 
     public static func compactArena(_ source: CompactFileArena) -> CompactFileArena {
-        let fresh = CompactFileArena(
+        var fresh = CompactFileArena(
             directories: source.directories,
             dirPathToIndex: source.dirPathToIndex,
             stats: source.stats

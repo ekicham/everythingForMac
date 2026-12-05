@@ -16,10 +16,11 @@ struct EverythingTestsRunner {
     }
 
     static func main() {
-        print("=== Running EverythingMac Unit & Performance Tests ===")
+        print("=== Running EverythingMac v\(EverythingCoreInfo.version) Unit, Concurrency & Performance Tests ===")
         testRecordMemoryLayout()
         testScannerPersistenceAndIncrementalUpdate()
         testEverythingQuerySyntaxAndSorting()
+        testConcurrentSearchDuringIncrementalUpdates()
         testSynthetic100kBenchmark()
 
         print("=== Summary: \(passed) assertions passed, \(failed) failed ===")
@@ -35,7 +36,7 @@ struct EverythingTestsRunner {
         print("[PASS] MemoryLayout<FileRecord>.stride == 32 bytes")
     }
 
-    // 2. Real APFS filesystem scan, binary .evidx persistence, and FSEvents incremental update
+    // 2. Real APFS filesystem scan, binary .evidx persistence, excluded cache path, and incremental update
     static func testScannerPersistenceAndIncrementalUpdate() {
         let fm = FileManager.default
         let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -73,6 +74,12 @@ struct EverythingTestsRunner {
             showHiddenFilesByDefault: true
         )
 
+        // Verify appSupportDirectory is always in effectiveExcludedPaths
+        check(
+            cfg.effectiveExcludedPaths.contains(CompactFileArena.normalizePath(IndexConfiguration.appSupportDirectory.path)),
+            "effectiveExcludedPaths must always contain appSupportDirectory"
+        )
+
         let indexer = FileIndexer()
         let arena = indexer.buildIndex(configuration: cfg)
 
@@ -99,7 +106,18 @@ struct EverythingTestsRunner {
         let wrongFpLoad = IndexPersistence.load(from: cacheURL, expectedFingerprint: cfg.fingerprint &+ 1)
         check(wrongFpLoad == nil, "Mismatched config fingerprint should invalidate cache")
 
-        // Verify incremental directory update (create + delete + new subfolder)
+        // Verify FSEvents inside appSupportDirectory does NOT mutate arena (breaks self-trigger loop!)
+        var selfTriggerMutated = true
+        _ = indexer.applyIncrementalUpdate(
+            changedDirPaths: [IndexConfiguration.appSupportDirectory.path],
+            latestEventId: 88888,
+            to: arena,
+            configuration: cfg,
+            didMutate: &selfTriggerMutated
+        )
+        check(selfTriggerMutated == false, "Changes in appSupportDirectory must NOT trigger index mutation")
+
+        // Verify incremental directory update (create + delete + new subfolder + deleted subfolder)
         try! fm.removeItem(at: srcDir.appendingPathComponent("scanner_1.c"))
         try! Data(repeating: 0x55, count: 8192).write(to: srcDir.appendingPathComponent("NewFeature.swift"))
         let subNewDir = srcDir.appendingPathComponent("submodule", isDirectory: true)
@@ -113,15 +131,29 @@ struct EverythingTestsRunner {
             configuration: cfg
         )
 
-        check(engine.search(query: "scanner_1.c", in: updated).totalMatchCount == 0, "Deleted file should no longer match")
+        // Original `arena` snapshot must remain untouched (COW guarantee!)
+        check(engine.search(query: "scanner_1.c", in: arena).totalMatchCount == 1, "Original COW snapshot must still contain scanner_1.c")
+        check(engine.search(query: "scanner_1.c", in: updated).totalMatchCount == 0, "Deleted file should no longer match in updated snapshot")
         check(engine.search(query: "NewFeature.swift", in: updated).totalMatchCount == 1, "Created file should match immediately")
         check(engine.search(query: "helper.swift", in: updated).totalMatchCount == 1, "File in newly created child directory should match")
-        print("[PASS] Scanner, binary .evidx persistence, and incremental update verified")
+
+        // Now remove the entire `submodule` directory and verify subtree removal
+        try! fm.removeItem(at: subNewDir)
+        let afterDirRemove = indexer.applyIncrementalUpdate(
+            changedDirPaths: [subNewDir.path],
+            latestEventId: 100000,
+            to: updated,
+            configuration: cfg
+        )
+        check(engine.search(query: "helper.swift", in: afterDirRemove).totalMatchCount == 0, "File inside deleted directory should be removed")
+        check(engine.search(query: "submodule", in: afterDirRemove).totalMatchCount == 0, "Deleted directory record itself should be removed")
+
+        print("[PASS] Scanner, COW snapshot isolation, self-trigger prevention, and incremental update verified")
     }
 
     // 3. Full Everything query language & sorting verification
     static func testEverythingQuerySyntaxAndSorting() {
-        let arena = CompactFileArena()
+        var arena = CompactFileArena()
         let dDocs = arena.internDirectory("/Users/demo/Documents")
         let dCode = arena.internDirectory("/Users/demo/Projects/App")
         let dMedia = arena.internDirectory("/Users/demo/Media")
@@ -159,27 +191,16 @@ struct EverythingTestsRunner {
 
         let engine = QueryEngine()
 
-        // Implicit AND + NOT
         check(engine.search(query: "report pdf !draft", in: arena).totalMatchCount == 1, "AND + NOT")
-
-        // OR + precedence + < > grouping
         check(engine.search(query: "xlsx | mp4", in: arena).totalMatchCount == 2, "OR operator")
         check(engine.search(query: "<report 2025> | mp4", in: arena).totalMatchCount == 2, "Angle bracket grouping")
-
-        // Exact quotes
         check(engine.search(query: "\"Budget Summary\"", in: arena).totalMatchCount == 1, "Quoted phrase with space")
-
-        // Wildcards * and ? (including UTF-8 single codepoint '?')
         check(engine.search(query: "*.py", in: arena).totalMatchCount == 3, "Glob *.py")
         check(engine.search(query: "test_?.py", in: arena).totalMatchCount == 2, "Single-char ? glob (excludes test_10.py)")
         check(engine.search(query: "测试报告_?.docx", in: arena).totalMatchCount == 1, "UTF-8 Chinese + ? glob")
-
-        // Case modifier & Whole Word
         check(engine.search(query: "case:Report", in: arena).totalMatchCount == 1, "Inline case:Report")
         check(engine.search(query: "ww:test", in: arena).totalMatchCount == 0, "ww:test should not match test_1 because '_' is word char")
         check(engine.search(query: "ww:Budget", in: arena).totalMatchCount == 1, "ww:Budget matches Budget Summary.xlsx")
-
-        // Extensions, Size, Date, Folder/File, Parent, Regex
         check(engine.search(query: "ext:swift;py", in: arena).totalMatchCount == 4, "ext:swift;py")
         check(engine.search(query: "size:empty", in: arena).totalMatchCount == 1, "size:empty")
         check(engine.search(query: "size:>10mb", in: arena).totalMatchCount == 2, "size:>10mb (12MB JPG + 250MB MP4)")
@@ -189,7 +210,6 @@ struct EverythingTestsRunner {
         check(engine.search(query: "parent:/Users/demo/Media", in: arena).totalMatchCount == 2, "parent: modifier")
         check(engine.search(query: "regex:^IMG_\\d+\\.JPG$", in: arena).totalMatchCount == 1, "Inline regex:")
 
-        // Sorting by size descending
         var sortOpts = SearchOptions(sortField: .size, sortOrder: .descending)
         let sortedBySize = engine.search(query: "file:", in: arena, options: sortOpts)
         if let first = sortedBySize.matchingIndices.first, let topItem = arena.itemView(at: first) {
@@ -204,9 +224,116 @@ struct EverythingTestsRunner {
         print("[PASS] Everything query syntax & zero-allocation sorting verified")
     }
 
-    // 4. 100,000-file Synthetic Arena Benchmark
+    // 4. Regression Stress Test for Crash C826FBCF (Concurrent Search/memcmp Sort vs. Incremental Buffer Reallocation)
+    static func testConcurrentSearchDuringIncrementalUpdates() {
+        let fm = FileManager.default
+        let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("EverythingMacRaceTest_\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let hotDir = tempRoot.appendingPathComponent("hot_updates", isDirectory: true)
+        try! fm.createDirectory(at: hotDir, withIntermediateDirectories: true)
+
+        for i in 0..<600 {
+            try! Data(repeating: 0x30, count: 16).write(
+                to: hotDir.appendingPathComponent("InitialLongFileNameForBufferGrowth_\(i)_测试文件.swift")
+            )
+        }
+
+        let cfg = IndexConfiguration(
+            rootPaths: [tempRoot.path],
+            excludedDirNames: [],
+            excludedPaths: [],
+            indexInsidePackages: false,
+            showHiddenFilesByDefault: true
+        )
+
+        let indexer = FileIndexer()
+        let lock = NSLock()
+        var sharedArena = indexer.buildIndex(configuration: cfg)
+        var writerDone = false
+
+        let group = DispatchGroup()
+        let searchQueue = DispatchQueue(label: "test.concurrent.readers", attributes: .concurrent)
+        let sortFields: [SortField] = [.name, .path, .extensionName, .size]
+
+        // Launch 4 concurrent search + sort + itemView threads hammering `memcmp` on `lowerNameBytes`
+        var totalCompletedSearches = 0
+        let countLock = NSLock()
+
+        for workerId in 0..<4 {
+            group.enter()
+            searchQueue.async {
+                let engine = QueryEngine()
+                var localRuns = 0
+                while true {
+                    lock.lock()
+                    let snapshot = sharedArena
+                    let finished = writerDone
+                    lock.unlock()
+
+                    let field = sortFields[(workerId + localRuns) % sortFields.count]
+                    let res = engine.search(
+                        query: "",
+                        in: snapshot,
+                        options: SearchOptions(sortField: field, sortOrder: .ascending)
+                    )
+                    // Materialize first & last items to verify `nameBytes` and `directories` integrity
+                    if let firstIdx = res.matchingIndices.first {
+                        _ = snapshot.itemView(at: firstIdx)
+                    }
+                    if let lastIdx = res.matchingIndices.last {
+                        _ = snapshot.itemView(at: lastIdx)
+                    }
+                    localRuns += 1
+                    if finished { break }
+                }
+                countLock.lock()
+                totalCompletedSearches += localRuns
+                countLock.unlock()
+                group.leave()
+            }
+        }
+
+        // Simultaneously mutate filesystem and trigger repeated buffer growth + compactions on writer thread
+        for round in 0..<40 {
+            let newFile = hotDir.appendingPathComponent("DynamicFile_Round_\(round)_ExtraPaddingBytesForRealloc.swift")
+            try? Data(repeating: 0x31, count: 32).write(to: newFile)
+
+            lock.lock()
+            let baseSnap = sharedArena
+            lock.unlock()
+
+            var updated = indexer.applyIncrementalUpdate(
+                changedDirPaths: [hotDir.path],
+                latestEventId: UInt64(1000 + round),
+                to: baseSnap,
+                configuration: cfg
+            )
+            if round % 5 == 0 {
+                updated = FileIndexer.compactArena(updated)
+            }
+
+            lock.lock()
+            sharedArena = updated
+            lock.unlock()
+        }
+
+        lock.lock()
+        writerDone = true
+        let finalCount = sharedArena.activeCount
+        lock.unlock()
+
+        group.wait()
+
+        check(finalCount >= 640, "Expected final activeCount >= 640 after 40 incremental rounds, got \(finalCount)")
+        check(totalCompletedSearches >= 4, "Concurrent search workers completed \(totalCompletedSearches) sorted searches without crash")
+        print("[PASS] Concurrent search/sort vs. incremental reallocation stress test passed (\(totalCompletedSearches) parallel searches)")
+    }
+
+    // 5. 100,000-file Synthetic Arena Benchmark
     static func testSynthetic100kBenchmark() {
-        let arena = CompactFileArena()
+        var arena = CompactFileArena()
         let itemCount = 100_000
 
         var dirIds = [Int32]()

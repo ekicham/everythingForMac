@@ -66,7 +66,8 @@ public struct IndexConfiguration: Codable, Equatable, Sendable {
             "/net",
             "/home",
             "/Volumes/Recovery",
-            "/private/var/vm"
+            "/private/var/vm",
+            Self.appSupportDirectory.path
         ]
         self.indexInsidePackages = indexInsidePackages
         self.showHiddenFilesByDefault = showHiddenFilesByDefault
@@ -84,6 +85,14 @@ public struct IndexConfiguration: Codable, Equatable, Sendable {
             }
         }
         return paths
+    }
+
+    /// Always includes `appSupportDirectory` even when loading older config.json files,
+    /// preventing index cache writes (`index.evidx`) from re-triggering incremental indexing.
+    public var effectiveExcludedPaths: Set<String> {
+        var result = Set(excludedPaths.map { CompactFileArena.normalizePath($0) })
+        result.insert(CompactFileArena.normalizePath(Self.appSupportDirectory.path))
+        return result
     }
 
     /// Computes a deterministic 64-bit FNV-1a fingerprint so cache invalidation detects scope changes
